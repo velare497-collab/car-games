@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Car Games 3D
+Comment=Запустити гру Car Games 3D
+# %k - шлях до цього .desktop файлу, тому ярлик працює з будь-якого місця
+Exec=sh -c 'cd "$(dirname "$(readlink -f "%k")")" && ./run_game.sh'
+Icon=application-x-executable
+Terminal=false
+Categories=Game;
+StartupNotify=true
