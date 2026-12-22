@@ -1,10 +1,11 @@
 // Car Games 3D - псевдо-3D аркадна гонка (SDL2 + SDL2_image + SDL2_ttf + SDL2_mixer).
 //
-// Керування: A/D або стрілки - кермо, P - пауза, M - звук, F11 - повний екран,
-//            ENTER - старт, C / стрілки в меню - колір фургона, ESC - меню/вихід.
+// Керування в грі: A/D або стрілки - кермо, P - пауза, M - звук, F11 - повний екран, ESC - лобі.
+// Лобі: ↑/↓ - вибір, ENTER - підтвердити, ESC - назад (слоти збереження, налаштування, гараж).
 //
 // Параметри командного рядка (для тестів): --autoplay[=dumb] --frames N --shot file.bmp
 //                                          --seed N --start --lives N --paint N
+//                                          --slot N --screen lobby|slots|settings|garage
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <sstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -56,14 +58,41 @@ constexpr int COIN_FRAMES = 8;
 const char* const PAINT_FILES[NUM_PAINTS] = {"car_orange.png", "car_blue.png", "car_sand.png", "car_green.png"};
 const char* const PAINT_NAMES[NUM_PAINTS] = {"Помаранчевий", "Синій", "Пісочний", "Зелений"};
 
+constexpr int NUM_SLOTS = 3;
+const char* const DIFF_NAMES[3] = {"Легка", "Звичайна", "Складна"};
+const int DIFF_LIVES[3] = {5, 3, 2};
+const float DIFF_SPEED[3] = {0.9f, 1.0f, 1.15f};
+
+// Один слот збереження (профіль гравця)
+struct Slot {
+    bool used = false;
+    int best = 0;       // найкращий результат
+    int coins = 0;      // всього зібрано монет
+    int games = 0;      // зіграно ігор
+    int paint = 0;      // колір фургона
+    int seconds = 0;    // час у грі
+};
+
+// Налаштування (спільні для всіх слотів)
+struct Settings {
+    int volume = 8;             // 0..10
+    bool engine = true;         // звук двигуна
+    bool fullscreen = false;
+    int difficulty = 1;         // 0 легка, 1 звичайна, 2 складна
+    bool showFps = false;
+};
+
 struct Options {
     bool autoplay = false;
     bool dumbBot = false;
     bool start = false;
     int maxFrames = 0;
     unsigned seed = 0;
-    int lives = START_LIVES;
+    int lives = 0;              // 0 = за складністю
     int paint = -1;
+    int slot = -1;
+    std::string screen;
+    std::string keys;           // тест: імітація клавіш (up,down,left,right,enter,esc,del,c,r,p)
     std::string shot;
 };
 
@@ -73,7 +102,7 @@ struct Tex {
     int h = 0;
 };
 
-enum class State { Menu, Playing, Paused, GameOver };
+enum class State { Lobby, Slots, Settings, Garage, Playing, Paused, GameOver };
 
 struct Entity {
     enum Kind { Coin, Drum } kind = Coin;
@@ -114,8 +143,23 @@ private:
     bool loadTex(Tex& out, const std::string& rel, bool required);
     void loadFonts();
     void loadSounds();
-    void loadSave();
-    void saveBest();
+    void loadProfile();
+    void saveProfile() const;
+    void applySlot();
+    void commitRun();
+    void applyAudio();
+    void applyFullscreen();
+    void resetSettings();
+    void changePaint(int d);
+    void adjustSetting(int row, int dir);
+    void goTo(State st, int sel = 0);
+    void menuKey(SDL_Keycode key, bool& running);
+    void leaveRun();
+    bool inMenu() const {
+        return state_ == State::Lobby || state_ == State::Slots || state_ == State::Settings || state_ == State::Garage;
+    }
+    int lives() const { return opt_.lives > 0 ? opt_.lives : DIFF_LIVES[set_.difficulty]; }
+    float diffSpeed() const { return DIFF_SPEED[set_.difficulty]; }
     void shutdown();
 
     // ---- логіка ----
@@ -142,7 +186,12 @@ private:
     void drawWorld();
     void drawCar(float scale, float cx, float bottom, bool menuPreview);
     void drawHud();
-    void drawMenu();
+    void drawLobby();
+    void drawSlots();
+    void drawSettings();
+    void drawGarage();
+    void drawRow(int x, int y, int w, int h, const std::string& label, const std::string& value, bool sel);
+    void drawMenuBackdrop(const char* title);
     void drawPauseOrOver();
     void drawParticles();
     void fill(float x, float y, float w, float h, SDL_Color c);
@@ -169,11 +218,10 @@ private:
     bool vsync_ = false;
     bool audioOk_ = false;
     bool muted_ = false;
-    bool fullscreen_ = false;
     bool ttfOk_ = false;
     bool imgOk_ = false;
     std::string assetDir_;
-    std::string savePath_;
+    std::string profilePath_;
 
     std::array<Tex, NUM_PAINTS> cars_{};
     Tex glow_, shadow_, coin_, sky_, tree_, title_;
@@ -191,7 +239,16 @@ private:
     };
     std::map<std::string, CachedText> textCache_;
 
-    State state_ = State::Menu;
+    State state_ = State::Lobby;
+    std::array<Slot, NUM_SLOTS> slots_{};
+    Settings set_;
+    int active_ = 0;                    // активний слот
+    int sel_ = 0;                       // вибраний рядок у меню
+    bool confirmDel_ = false;
+    std::string slotMsg_;
+    bool runActive_ = false;            // триває забіг, який ще не записано у слот
+    float runTime_ = 0;
+    int fps_ = 0;
     std::vector<Entity> entities_;
     std::vector<Tree> trees_;
     std::vector<Particle> particles_;
@@ -294,19 +351,116 @@ void Game::loadSounds() {
     if (sndEngine_) Mix_VolumeChunk(sndEngine_, MIX_MAX_VOLUME / 5);
 }
 
-void Game::loadSave() {
+void Game::loadProfile() {
     char* pref = SDL_GetPrefPath("CarGames", "CarGames3D");
-    savePath_ = pref ? std::string(pref) + "savegame.txt" : std::string("savegame.txt");
+    const std::string dir = pref ? std::string(pref) : std::string();
     if (pref) SDL_free(pref);
-    std::ifstream in(savePath_);
-    int best = 0, paint = 0;
-    if (in >> best) best_ = std::max(0, best);
-    if (in >> paint) paint_ = std::max(0, std::min(NUM_PAINTS - 1, paint));
+    profilePath_ = dir + "profile.cfg";
+
+    std::ifstream in(profilePath_);
+    if (in) {
+        std::string line;
+        while (std::getline(in, line)) {
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = line.substr(0, eq);
+            std::istringstream v(line.substr(eq + 1));
+            int a = 0;
+            if (k == "active") { if (v >> a) active_ = std::max(0, std::min(NUM_SLOTS - 1, a)); }
+            else if (k == "volume") { if (v >> a) set_.volume = std::max(0, std::min(10, a)); }
+            else if (k == "engine") { if (v >> a) set_.engine = a != 0; }
+            else if (k == "fullscreen") { if (v >> a) set_.fullscreen = a != 0; }
+            else if (k == "difficulty") { if (v >> a) set_.difficulty = std::max(0, std::min(2, a)); }
+            else if (k == "fps") { if (v >> a) set_.showFps = a != 0; }
+            else if (k.size() == 5 && k.compare(0, 4, "slot") == 0 && k[4] >= '0' && k[4] < '0' + NUM_SLOTS) {
+                Slot sl;
+                sl.used = true;
+                v >> sl.best >> sl.coins >> sl.games >> sl.paint >> sl.seconds;
+                sl.best = std::max(0, sl.best);
+                sl.coins = std::max(0, sl.coins);
+                sl.games = std::max(0, sl.games);
+                sl.seconds = std::max(0, sl.seconds);
+                sl.paint = std::max(0, std::min(NUM_PAINTS - 1, sl.paint));
+                slots_[k[4] - '0'] = sl;
+            }
+        }
+    } else {
+        // міграція зі старого формату (savegame.txt: рекорд і колір)
+        std::ifstream old(dir + "savegame.txt");
+        int best = 0, paint = 0;
+        if (old >> best) {
+            slots_[0].used = true;
+            slots_[0].best = std::max(0, best);
+            if (old >> paint) slots_[0].paint = std::max(0, std::min(NUM_PAINTS - 1, paint));
+        }
+    }
+    if (opt_.slot >= 0) active_ = std::min(NUM_SLOTS - 1, opt_.slot);
+    slots_[active_].used = true;        // активний слот завжди існує
 }
 
-void Game::saveBest() {
-    std::ofstream out(savePath_);
-    if (out) out << best_ << "\n" << paint_ << "\n";
+void Game::saveProfile() const {
+    std::ofstream out(profilePath_);
+    if (!out) return;
+    out << "active=" << active_ << "\n"
+        << "volume=" << set_.volume << "\n"
+        << "engine=" << (set_.engine ? 1 : 0) << "\n"
+        << "fullscreen=" << (set_.fullscreen ? 1 : 0) << "\n"
+        << "difficulty=" << set_.difficulty << "\n"
+        << "fps=" << (set_.showFps ? 1 : 0) << "\n";
+    for (int i = 0; i < NUM_SLOTS; ++i) {
+        const Slot& sl = slots_[i];
+        if (!sl.used) continue;
+        out << "slot" << i << "=" << sl.best << " " << sl.coins << " " << sl.games << " " << sl.paint << " "
+            << sl.seconds << "\n";
+    }
+}
+
+// Підтягує дані активного слота у гру
+void Game::applySlot() {
+    best_ = slots_[active_].best;
+    paint_ = std::max(0, std::min(NUM_PAINTS - 1, slots_[active_].paint));
+}
+
+// Записує результат забігу в активний слот
+void Game::commitRun() {
+    if (!runActive_) return;
+    runActive_ = false;
+    Slot& sl = slots_[active_];
+    sl.best = std::max(sl.best, coins_);
+    sl.coins += coins_;
+    if (coins_ > 0 || runTime_ > 3.0f) ++sl.games;
+    sl.seconds += iround(runTime_);
+    best_ = sl.best;
+    saveProfile();
+}
+
+void Game::applyAudio() {
+    if (!audioOk_) return;
+    Mix_Volume(-1, muted_ ? 0 : set_.volume * MIX_MAX_VOLUME / 10);
+}
+
+void Game::applyFullscreen() {
+    if (window_) SDL_SetWindowFullscreen(window_, set_.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+}
+
+void Game::resetSettings() {
+    set_ = Settings{};
+    applyAudio();
+    applyFullscreen();
+    saveProfile();
+}
+
+void Game::changePaint(int d) {
+    paint_ = (paint_ + NUM_PAINTS + d) % NUM_PAINTS;
+    slots_[active_].paint = paint_;
+    saveProfile();
+}
+
+void Game::goTo(State st, int sel) {
+    state_ = st;
+    sel_ = sel;
+    confirmDel_ = false;
+    slotMsg_.clear();
 }
 
 bool Game::init() {
@@ -368,8 +522,11 @@ bool Game::init() {
     else std::fprintf(stderr, "TTF init failed: %s\n", TTF_GetError());
 
     loadSounds();
-    loadSave();
+    loadProfile();
+    applySlot();
     if (opt_.paint >= 0) paint_ = opt_.paint % NUM_PAINTS;
+    applyAudio();
+    if (set_.fullscreen) applyFullscreen();
     return true;
 }
 
@@ -478,12 +635,15 @@ void Game::burst(float x, float y, SDL_Color c, int n, float power) {
 }
 
 void Game::startGame() {
+    commitRun();                        // якщо перезапуск посеред гри - зберегти результат
+    runActive_ = true;
+    runTime_ = 0;
     state_ = State::Playing;
     entities_.clear();
     trees_.clear();
     particles_.clear();
     coins_ = 0;
-    lives_ = opt_.lives;
+    lives_ = lives();
     x_ = vx_ = 0;
     speed_ = 24.0f;
     dist_ = 0;
@@ -498,14 +658,13 @@ void Game::startGame() {
     }
     if (audioOk_) {
         if (sndStart_) Mix_PlayChannel(-1, sndStart_, 0);
-        if (sndEngine_) Mix_PlayChannel(0, sndEngine_, -1);
+        if (sndEngine_ && set_.engine) Mix_PlayChannel(0, sndEngine_, -1);
     }
 }
 
 void Game::endGame() {
     state_ = State::GameOver;
-    best_ = std::max(best_, coins_);
-    saveBest();
+    commitRun();
     if (audioOk_) {
         Mix_HaltChannel(0);
         if (sndOver_) Mix_PlayChannel(-1, sndOver_, 0);
@@ -533,7 +692,8 @@ void Game::stepWorld(float steer) {
     time_ += dt;
     updateCurvature();
 
-    const float target = std::min(62.0f, 26.0f + 3.0f * (level() - 1));
+    runTime_ += dt;
+    const float target = std::min(62.0f, 26.0f + 3.0f * (level() - 1)) * diffSpeed();
     speed_ += (target - speed_) * std::min(1.0f, dt * 1.5f);
     dist_ += speed_ * dt;
     skyScroll_ += curvature_ * speed_ * 0.35f * dt;
@@ -614,7 +774,10 @@ void Game::update() {
                      particles_.end());
 
     switch (state_) {
-    case State::Menu:
+    case State::Lobby:
+    case State::Slots:
+    case State::Settings:
+    case State::Garage:
         time_ += DT;
         updateCurvature();
         dist_ += 16.0f * DT;
@@ -648,23 +811,124 @@ void Game::update() {
     }
 }
 
+// Вихід із забігу в лобі
+void Game::leaveRun() {
+    commitRun();
+    if (audioOk_) Mix_HaltChannel(0);
+    goTo(State::Lobby, 0);
+    speed_ = 24.0f;
+    entities_.clear();
+    trees_.clear();
+    particles_.clear();
+}
+
+void Game::adjustSetting(int row, int dir) {
+    switch (row) {
+    case 0:
+        set_.volume = std::max(0, std::min(10, set_.volume + dir));
+        applyAudio();
+        if (audioOk_ && sndCoin_ && !muted_) Mix_PlayChannel(-1, sndCoin_, 0);
+        break;
+    case 1: set_.engine = !set_.engine; break;
+    case 2: set_.fullscreen = !set_.fullscreen; applyFullscreen(); break;
+    case 3: set_.difficulty = (set_.difficulty + 3 + dir) % 3; break;
+    case 4: set_.showFps = !set_.showFps; break;
+    default: return;
+    }
+    saveProfile();
+}
+
+void Game::menuKey(SDL_Keycode key, bool& running) {
+    const bool up = key == SDLK_UP || key == SDLK_w;
+    const bool down = key == SDLK_DOWN || key == SDLK_s;
+    const bool left = key == SDLK_LEFT || key == SDLK_a;
+    const bool right = key == SDLK_RIGHT || key == SDLK_d;
+    const bool ok = key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE;
+    const bool back = key == SDLK_ESCAPE;
+    const int dy = (down ? 1 : 0) - (up ? 1 : 0);
+    const int dx = (right ? 1 : 0) - (left ? 1 : 0);
+    if (key != SDLK_DELETE && key != SDLK_BACKSPACE) confirmDel_ = false;
+    if (dy != 0 || dx != 0 || ok || back) slotMsg_.clear();
+
+    switch (state_) {
+    case State::Lobby:
+        if (dy) sel_ = (sel_ + 5 + dy) % 5;
+        else if (back) running = false;
+        else if (sel_ == 1 && (dx || key == SDLK_c)) changePaint(dx < 0 ? -1 : 1);
+        else if (ok) {
+            switch (sel_) {
+            case 0: startGame(); break;
+            case 1: goTo(State::Garage); break;
+            case 2: goTo(State::Slots, active_); break;
+            case 3: goTo(State::Settings); break;
+            default: running = false; break;
+            }
+        }
+        break;
+
+    case State::Garage:
+        if (dx || key == SDLK_c) changePaint(dx < 0 ? -1 : 1);
+        else if (ok || back) goTo(State::Lobby, 1);
+        break;
+
+    case State::Slots:
+        if (dy) sel_ = (sel_ + NUM_SLOTS + dy) % NUM_SLOTS;
+        else if (back) goTo(State::Lobby, 2);
+        else if (ok) {
+            if (!slots_[sel_].used) slots_[sel_] = Slot{true, 0, 0, 0, 0, 0};
+            active_ = sel_;
+            applySlot();
+            saveProfile();
+            goTo(State::Lobby, 0);
+        } else if (key == SDLK_DELETE || key == SDLK_BACKSPACE) {
+            if (!slots_[sel_].used) break;
+            if (!confirmDel_) { confirmDel_ = true; break; }
+            confirmDel_ = false;
+            slots_[sel_] = Slot{};
+            if (sel_ == active_) { slots_[active_].used = true; applySlot(); }   // активний слот просто обнуляється
+            saveProfile();
+            slotMsg_ = "Слот " + std::to_string(sel_ + 1) + " очищено";
+        }
+        break;
+
+    case State::Settings:
+        if (dy) sel_ = (sel_ + 7 + dy) % 7;
+        else if (back) goTo(State::Lobby, 3);
+        else if (sel_ <= 4 && dx) adjustSetting(sel_, dx);
+        else if (ok) {
+            if (sel_ >= 1 && sel_ <= 4) adjustSetting(sel_, 1);
+            else if (sel_ == 5) { resetSettings(); slotMsg_ = "Налаштування скинуто"; }
+            else if (sel_ == 6) goTo(State::Lobby, 3);
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
 void Game::onKey(SDL_Keycode key, bool& running) {
+    if (key == SDLK_F11) {
+        set_.fullscreen = !set_.fullscreen;
+        applyFullscreen();
+        saveProfile();
+        return;
+    }
+    if (key == SDLK_m) {
+        muted_ = !muted_;
+        applyAudio();
+        return;
+    }
+    if (inMenu()) { menuKey(key, running); return; }
+
     switch (key) {
     case SDLK_ESCAPE:
-        if (state_ == State::Menu) running = false;
-        else {
-            if (state_ == State::Playing || state_ == State::Paused) { best_ = std::max(best_, coins_); saveBest(); }
-            if (audioOk_) Mix_HaltChannel(0);
-            state_ = State::Menu;
-            speed_ = 24.0f;
-            entities_.clear();
-            trees_.clear();
-        }
+        leaveRun();
         break;
     case SDLK_RETURN:
     case SDLK_KP_ENTER:
     case SDLK_SPACE:
-        if (state_ == State::Menu || state_ == State::GameOver) startGame();
+        if (state_ == State::GameOver) startGame();
         break;
     case SDLK_r:
         if (state_ == State::GameOver || state_ == State::Paused) startGame();
@@ -672,23 +936,6 @@ void Game::onKey(SDL_Keycode key, bool& running) {
     case SDLK_p:
         if (state_ == State::Playing) { state_ = State::Paused; if (audioOk_) Mix_Pause(0); }
         else if (state_ == State::Paused) { state_ = State::Playing; if (audioOk_) Mix_Resume(0); }
-        break;
-    case SDLK_m:
-        muted_ = !muted_;
-        if (audioOk_) Mix_Volume(-1, muted_ ? 0 : MIX_MAX_VOLUME);
-        break;
-    case SDLK_F11:
-        fullscreen_ = !fullscreen_;
-        SDL_SetWindowFullscreen(window_, fullscreen_ ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-        break;
-    case SDLK_c:
-    case SDLK_RIGHT:
-    case SDLK_d:
-        if (state_ == State::Menu) { paint_ = (paint_ + 1) % NUM_PAINTS; saveBest(); }
-        break;
-    case SDLK_LEFT:
-    case SDLK_a:
-        if (state_ == State::Menu) { paint_ = (paint_ + NUM_PAINTS - 1) % NUM_PAINTS; saveBest(); }
         break;
     default:
         break;
@@ -702,6 +949,29 @@ int Game::run() {
     double acc = 0;
     int frames = 0;
     if (opt_.autoplay || opt_.start) startGame();
+    else if (opt_.screen == "slots") goTo(State::Slots, active_);
+    else if (opt_.screen == "settings") goTo(State::Settings);
+    else if (opt_.screen == "garage") goTo(State::Garage);
+    std::vector<SDL_Keycode> scripted;
+    {
+        std::istringstream ks(opt_.keys);
+        std::string k;
+        while (std::getline(ks, k, ',')) {
+            if (k == "up") scripted.push_back(SDLK_UP);
+            else if (k == "down") scripted.push_back(SDLK_DOWN);
+            else if (k == "left") scripted.push_back(SDLK_LEFT);
+            else if (k == "right") scripted.push_back(SDLK_RIGHT);
+            else if (k == "enter") scripted.push_back(SDLK_RETURN);
+            else if (k == "esc") scripted.push_back(SDLK_ESCAPE);
+            else if (k == "del") scripted.push_back(SDLK_DELETE);
+            else if (k == "c") scripted.push_back(SDLK_c);
+            else if (k == "r") scripted.push_back(SDLK_r);
+            else if (k == "p") scripted.push_back(SDLK_p);
+        }
+    }
+    size_t scriptPos = 0;
+    double fpsAcc = 0;
+    int fpsFrames = 0;
 
     while (running) {
         SDL_Event e;
@@ -709,10 +979,14 @@ int Game::run() {
             if (e.type == SDL_QUIT) running = false;
             else if (e.type == SDL_KEYDOWN && !e.key.repeat) onKey(e.key.keysym.sym, running);
         }
+        if (scriptPos < scripted.size() && frames % 3 == 2) onKey(scripted[scriptPos++], running);
         const Uint64 now = SDL_GetPerformanceCounter();
         double dt = static_cast<double>(now - last) / static_cast<double>(freq);
         last = now;
         if (dt > 0.25) dt = 0.25;                       // після паузи/перетягування вікна
+        fpsAcc += dt;
+        ++fpsFrames;
+        if (fpsAcc >= 0.5) { fps_ = iround(static_cast<float>(fpsFrames / fpsAcc)); fpsAcc = 0; fpsFrames = 0; }
 
         if (opt_.maxFrames > 0) {                       // тестовий режим: рівно один крок на кадр
             update();
@@ -734,8 +1008,8 @@ int Game::run() {
         }
         if (opt_.autoplay && state_ == State::GameOver && opt_.maxFrames == 0) startGame();
     }
-    best_ = std::max(best_, coins_);
-    saveBest();
+    commitRun();
+    saveProfile();
     return 0;
 }
 
@@ -881,7 +1155,7 @@ void Game::drawWorld() {
         carDrawn = true;
     };
     for (const Item& it : items) {
-        if (!carDrawn && it.z < PLAYER_Z && state_ != State::Menu) drawCarNow();
+        if (!carDrawn && it.z < PLAYER_Z && !inMenu()) drawCarNow();
         if (it.z < 0.15f) continue;
         const float s = scaleAt(it.z);
         const float cx0 = screenX(it.type == 0 ? trees_[it.idx].x : entities_[it.idx].x, it.z);
@@ -913,7 +1187,7 @@ void Game::drawWorld() {
         }
     }
     if (!carDrawn) {
-        if (state_ == State::Menu) return;
+        if (inMenu()) return;
         drawCarNow();
     }
 }
@@ -938,7 +1212,7 @@ void Game::drawHud() {
     const SDL_Rect src{2 * fw, 0, fw, car.h};
     const float iw = 50.0f, ih = iw * car.h / fw;
     for (int i = 0; i < MAX_LIVES; ++i) {
-        if (i >= std::max(START_LIVES, lives_) && i >= lives_) continue;
+        if (i >= std::max(lives(), lives_)) continue;
         SDL_SetTextureColorMod(car.t, i < lives_ ? 255 : 0, i < lives_ ? 255 : 0, i < lives_ ? 255 : 0);
         sprite(car, &src, WINDOW_W - 36.0f - i * 56.0f, 12.0f + ih, iw, ih, i < lives_ ? 255 : 90);
         SDL_SetTextureColorMod(car.t, 255, 255, 255);
@@ -948,31 +1222,124 @@ void Game::drawHud() {
              static_cast<Uint8>(255 * clampf(toastTimer_ * 2.0f, 0.0f, 1.0f)));
 }
 
-void Game::drawMenu() {
+static const SDL_Color C_WHITE{255, 255, 255, 255};
+static const SDL_Color C_GOLD{255, 224, 90, 255};
+static const SDL_Color C_SOFT{210, 220, 235, 255};
+
+void Game::drawMenuBackdrop(const char* title) {
     fillA(0, 0, WINDOW_W, WINDOW_H, 6, 14, 30, 150);
-    // титульна картинка
+    text(title, WINDOW_W / 2, 18, 2, C_WHITE, 1);
+}
+
+void Game::drawRow(int x, int y, int w, int h, const std::string& label, const std::string& value, bool sel) {
+    if (sel) {
+        fillA(x, y, w, h, 255, 200, 60, 70);
+        fillA(x, y, 4, h, 255, 210, 80, 255);
+    } else {
+        fillA(x, y, w, h, 0, 0, 0, 100);
+    }
+    const SDL_Color c = sel ? SDL_Color{255, 230, 140, 255} : SDL_Color{225, 232, 245, 255};
+    text(label, x + 18, y + (h - 30) / 2, 1, c);
+    if (!value.empty()) text(value, x + w - 18, y + (h - 30) / 2, 1, c, 2);
+}
+
+void Game::drawLobby() {
+    drawMenuBackdrop("CAR GAMES 3D");
     const float ts = 410.0f;
     SDL_Rect td{26, 100, iround(ts), iround(ts)};
     SDL_RenderCopy(renderer_, title_.t, nullptr, &td);
 
-    // фургон з вибором кольору
-    const Tex& car = cars_[paint_];
-    const int fw = car.w / NUM_FRAMES;
-    const float sc = 0.92f;
-    fillA(480, 120, 390, 340, 0, 0, 0, 110);
-    drawCar(sc, 675.0f, 360.0f, true);
-    text("◄", 505, 400, 2, SDL_Color{255, 255, 255, 255});
-    text("►", 845, 400, 2, SDL_Color{255, 255, 255, 255}, 2);
-    text(PAINT_NAMES[paint_], 675, 407, 1, SDL_Color{255, 210, 80, 255}, 1);
-    text("Колір фургона: ← → або C", 675, 440, 0, SDL_Color{210, 220, 235, 255}, 1);
-    (void)fw;
+    const Slot& sl = slots_[active_];
+    const int px = 470, pw = 410;
+    fillA(px, 100, pw, 64, 0, 0, 0, 130);
+    text("Слот " + std::to_string(active_ + 1), px + 18, 106, 1, C_GOLD);
+    text("Рекорд: " + std::to_string(sl.best) + "  ·  Складність: " + DIFF_NAMES[set_.difficulty], px + 18, 138, 0, C_SOFT);
 
-    text("CAR GAMES 3D", WINDOW_W / 2, 18, 2, SDL_Color{255, 255, 255, 255}, 1);
+    static const char* const labels[5] = {"Грати", "Гараж", "Слоти збереження", "Налаштування", "Вийти"};
+    for (int i = 0; i < 5; ++i) {
+        std::string val;
+        if (i == 1) val = PAINT_NAMES[paint_];
+        drawRow(px, 180 + i * 58, pw, 50, labels[i], val, sel_ == i);
+    }
     const Uint8 pulse = static_cast<Uint8>(170 + 85 * std::sin(time_ * 4.0f));
-    text("Натисни ENTER, щоб почати", WINDOW_W / 2, 520, 1, SDL_Color{255, 255, 255, 255}, 1, pulse);
-    text("Збирай монети, об'їжджай бочки · A/D або ← → кермо · P пауза · M звук · F11 екран", WINDOW_W / 2, 562, 0,
-         SDL_Color{200, 215, 235, 255}, 1);
-    text("Рекорд: " + std::to_string(best_), 26, 520, 1, SDL_Color{255, 224, 90, 255});
+    text("ENTER — вибрати", WINDOW_W / 2, 520, 1, C_WHITE, 1, pulse);
+    text("↑ ↓ вибір · ENTER підтвердити · ESC вийти · M звук · F11 екран", WINDOW_W / 2, 562, 0, SDL_Color{200, 215, 235, 255}, 1);
+}
+
+void Game::drawGarage() {
+    drawMenuBackdrop("Гараж");
+    fillA(255, 100, 390, 340, 0, 0, 0, 120);
+    drawCar(0.92f, 450.0f, 340.0f, true);
+    text("◄", 280, 362, 2, C_WHITE);
+    text("►", 620, 362, 2, C_WHITE, 2);
+    text(PAINT_NAMES[paint_], 450, 366, 1, SDL_Color{255, 210, 80, 255}, 1);
+    text("Колір для слота " + std::to_string(active_ + 1) + ": ← → або C", 450, 406, 0, C_SOFT, 1);
+    text("ENTER або ESC — назад", WINDOW_W / 2, 540, 0, C_SOFT, 1);
+}
+
+void Game::drawSlots() {
+    drawMenuBackdrop("Слоти збереження");
+    for (int i = 0; i < NUM_SLOTS; ++i) {
+        const Slot& sl = slots_[i];
+        const int x = 130, w = 640, h = 112, y = 90 + i * 128;
+        const bool sel = sel_ == i;
+        fillA(x, y, w, h, sel ? 255 : 0, sel ? 200 : 0, sel ? 60 : 0, sel ? 70 : 110);
+        if (sel) {
+            fillA(x, y, w, 3, 255, 210, 80, 255);
+            fillA(x, y + h - 3, w, 3, 255, 210, 80, 255);
+            fillA(x, y, 3, h, 255, 210, 80, 255);
+            fillA(x + w - 3, y, 3, h, 255, 210, 80, 255);
+        }
+        text("Слот " + std::to_string(i + 1), x + 20, y + 10, 1, sel ? SDL_Color{255, 230, 140, 255} : C_WHITE);
+        if (i == active_) text("[АКТИВНИЙ]", x + 140, y + 16, 0, SDL_Color{120, 230, 140, 255});
+        if (sl.used) {
+            text("Рекорд: " + std::to_string(sl.best), x + 20, y + 46, 1, C_GOLD);
+            text("Монет усього: " + std::to_string(sl.coins) + "  ·  Ігор: " + std::to_string(sl.games) +
+                     "  ·  Час: " + std::to_string(sl.seconds / 60) + " хв",
+                 x + 20, y + 82, 0, C_SOFT);
+            const Tex& car = cars_[std::max(0, std::min(NUM_PAINTS - 1, sl.paint))];
+            const int fw = car.w / NUM_FRAMES;
+            const SDL_Rect src{2 * fw, 0, fw, car.h};
+            const float iw = 78.0f;
+            sprite(car, &src, x + w - 62.0f, y + h - 6.0f, iw, iw * car.h / fw);
+        } else {
+            text("Порожній — ENTER, щоб створити", x + 20, y + 56, 0, SDL_Color{170, 185, 205, 255});
+        }
+    }
+    if (confirmDel_)
+        text("Натисніть DEL ще раз, щоб видалити слот " + std::to_string(sel_ + 1) + " (інша клавіша — скасувати)", WINDOW_W / 2, 490, 0,
+             SDL_Color{255, 130, 110, 255}, 1);
+    else if (!slotMsg_.empty())
+        text(slotMsg_, WINDOW_W / 2, 490, 0, SDL_Color{120, 230, 140, 255}, 1);
+    text("↑ ↓ вибір · ENTER обрати · DEL видалити · ESC назад", WINDOW_W / 2, 545, 0, C_SOFT, 1);
+}
+
+void Game::drawSettings() {
+    drawMenuBackdrop("Налаштування");
+    static const char* const labels[7] = {"Гучність", "Звук двигуна", "Повний екран", "Складність",
+                                          "Лічильник FPS", "Скинути налаштування", "Назад"};
+    static const char* const hints[7] = {"Загальна гучність ефектів і двигуна (M — вимкнути звук)",
+                                         "Постійний гул двигуна під час гри",
+                                         "Також перемикається клавішею F11",
+                                         "Легка: 5 життів, повільніше · Складна: 2 життя, швидше",
+                                         "Показувати кадри за секунду в кутку екрана",
+                                         "Повернути значення за замовчуванням (слоти не змінюються)",
+                                         "Повернутися в лобі"};
+    for (int i = 0; i < 7; ++i) {
+        std::string val;
+        switch (i) {
+        case 0: val = "◄ " + std::to_string(set_.volume) + " / 10 ►"; break;
+        case 1: val = set_.engine ? "Увімк." : "Вимк."; break;
+        case 2: val = set_.fullscreen ? "Увімк." : "Вимк."; break;
+        case 3: val = std::string("◄ ") + DIFF_NAMES[set_.difficulty] + " ►"; break;
+        case 4: val = set_.showFps ? "Увімк." : "Вимк."; break;
+        default: break;
+        }
+        drawRow(150, 85 + i * 56, 600, 48, labels[i], val, sel_ == i);
+    }
+    if (!slotMsg_.empty()) text(slotMsg_, WINDOW_W / 2, 490, 0, SDL_Color{120, 230, 140, 255}, 1);
+    else text(hints[sel_], WINDOW_W / 2, 490, 0, C_SOFT, 1);
+    text("↑ ↓ вибір · ← → змінити · ENTER · ESC назад", WINDOW_W / 2, 545, 0, C_SOFT, 1);
 }
 
 void Game::drawPauseOrOver() {
@@ -1018,11 +1385,15 @@ void Game::render(bool takeShot) {
     SDL_RenderSetViewport(renderer_, nullptr);
 
     switch (state_) {
-    case State::Menu: drawMenu(); break;
+    case State::Lobby: drawLobby(); break;
+    case State::Slots: drawSlots(); break;
+    case State::Settings: drawSettings(); break;
+    case State::Garage: drawGarage(); break;
     case State::Playing: drawHud(); break;
     case State::Paused: drawHud(); drawPauseOrOver(); break;
     case State::GameOver: drawHud(); drawPauseOrOver(); break;
     }
+    if (set_.showFps) text("FPS: " + std::to_string(fps_), WINDOW_W - 10, WINDOW_H - 28, 0, SDL_Color{200, 255, 200, 255}, 2);
     if (takeShot && !saveShot(opt_.shot)) std::fprintf(stderr, "Не вдалося зберегти знімок: %s\n", SDL_GetError());
     SDL_RenderPresent(renderer_);
 }
@@ -1034,7 +1405,9 @@ static void usage() {
               "  ./car_game                  звичайна гра\n"
               "  --autoplay[=dumb]           грає сама (dumb: ігнорує бочки)\n"
               "  --frames N --shot f.bmp     N кадрів, зберегти знімок і вийти\n"
-              "  --start                     пропустити меню\n"
+              "  --start                     пропустити лобі\n"
+              "  --slot N                    активний слот (0-2)\n"
+              "  --screen lobby|slots|settings|garage  відкрити екран (для знімків)\n"
               "  --seed N --lives N --paint N");
 }
 
@@ -1050,6 +1423,9 @@ int main(int argc, char** argv) {
         else if (a == "--seed") { int v = 0; next(v); opt.seed = static_cast<unsigned>(v); }
         else if (a == "--lives") next(opt.lives);
         else if (a == "--paint") next(opt.paint);
+        else if (a == "--slot") next(opt.slot);
+        else if (a == "--keys" && i + 1 < argc) opt.keys = argv[++i];
+        else if (a == "--screen" && i + 1 < argc) opt.screen = argv[++i];
         else if (a == "--shot" && i + 1 < argc) opt.shot = argv[++i];
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::fprintf(stderr, "Невідомий параметр: %s\n", a.c_str()); usage(); return 2; }
